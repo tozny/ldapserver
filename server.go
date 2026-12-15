@@ -2,6 +2,7 @@ package ldapserver
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -18,6 +19,11 @@ type Server struct {
 	WriteTimeout time.Duration  // optional write timeout
 	wg           sync.WaitGroup // group of goroutines (1 by client)
 	chDone       chan bool      // Channel Done, value => shutdown
+
+	// MaxMessageSize is the largest LDAP message, in bytes, accepted from a
+	// client. A client announcing a larger message is disconnected. Zero means
+	// DefaultMaxMessageSize.
+	MaxMessageSize int
 
 	// OnNewConnection, if non-nil, is called on new connections.
 	// If it returns non-nil, the connection is closed.
@@ -93,6 +99,7 @@ func (s *Server) serve() error {
 	}
 
 	i := 0
+	var acceptDelay time.Duration
 
 	for {
 		select {
@@ -104,18 +111,37 @@ func (s *Server) serve() error {
 		}
 
 		rw, err := s.Listener.Accept()
+		if err != nil {
+			select {
+			case <-s.chDone:
+				Logger.Print("Stopping server")
+				return nil
+			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			// Back off on errors such as "too many open files" instead of
+			// spinning on Accept.
+			if acceptDelay == 0 {
+				acceptDelay = 5 * time.Millisecond
+			} else {
+				acceptDelay *= 2
+			}
+			if acceptDelay > time.Second {
+				acceptDelay = time.Second
+			}
+			Logger.Printf("Accept error: %v; retrying in %v", err, acceptDelay)
+			time.Sleep(acceptDelay)
+			continue
+		}
+		acceptDelay = 0
 
 		if s.ReadTimeout != 0 {
 			rw.SetReadDeadline(time.Now().Add(s.ReadTimeout))
 		}
 		if s.WriteTimeout != 0 {
 			rw.SetWriteDeadline(time.Now().Add(s.WriteTimeout))
-		}
-		if nil != err {
-			if opErr, ok := err.(*net.OpError); ok || opErr.Timeout() {
-				continue
-			}
-			Logger.Println(err)
 		}
 
 		cli, err := s.newClient(rw)

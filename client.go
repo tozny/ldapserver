@@ -3,6 +3,7 @@ package ldapserver
 import (
 	"bufio"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -16,6 +17,8 @@ type client struct {
 	br            *bufio.Reader
 	bw            *bufio.Writer
 	chanOut       chan *ldap.LDAPMessage
+	outMu         sync.RWMutex // guards outClosed and sends on chanOut
+	outClosed     bool         // chanOut is closed: responses are dropped
 	wg            sync.WaitGroup
 	closing       chan bool
 	requestList   map[int]*Message
@@ -52,7 +55,7 @@ func (c *client) Addr() net.Addr {
 }
 
 func (c *client) ReadPacket() (*messagePacket, error) {
-	mP, err := readMessagePacket(c.br)
+	mP, err := readMessagePacket(c.br, c.srv.MaxMessageSize)
 	c.rawData = make([]byte, len(mP.bytes))
 	copy(c.rawData, mP.bytes)
 	return mP, err
@@ -60,14 +63,15 @@ func (c *client) ReadPacket() (*messagePacket, error) {
 
 func (c *client) serve() {
 	defer c.close()
+	// A panic while serving one connection must not take the whole server
+	// down. Runs before close(), which then tears the connection down.
+	defer func() {
+		if r := recover(); r != nil {
+			Logger.Printf("client %d: recovered from panic: %v\n%s", c.Numero, r, debug.Stack())
+		}
+	}()
 
 	c.closing = make(chan bool)
-	if onc := c.srv.OnNewConnection; onc != nil {
-		if err := onc(c.rwc); err != nil {
-			Logger.Printf("Erreur OnNewConnection: %s", err)
-			return
-		}
-	}
 
 	// Create the ldap response queue to be writted to client (buffered to 20)
 	// buffered to 20 means that If client is slow to handler responses, Server
@@ -82,20 +86,24 @@ func (c *client) serve() {
 		close(c.writeDone)
 	}()
 
+	// Called once the response queue exists, so close() can always run.
+	if onc := c.srv.OnNewConnection; onc != nil {
+		if err := onc(c.rwc); err != nil {
+			Logger.Printf("Erreur OnNewConnection: %s", err)
+			return
+		}
+	}
+
 	// Listen for server signal to shutdown
 	go func() {
 		for {
 			select {
 			case <-c.srv.chDone: // server signals shutdown process
-				c.wg.Add(1)
 				r := NewExtendedResponse(LDAPResultUnwillingToPerform)
 				r.SetDiagnosticMessage("server is about to stop")
 				r.SetResponseName(NoticeOfDisconnection)
 
-				m := ldap.NewLDAPMessageWithProtocolOp(r)
-
-				c.chanOut <- m
-				c.wg.Done()
+				c.send(ldap.NewLDAPMessageWithProtocolOp(r))
 				c.rwc.SetReadDeadline(time.Now().Add(time.Millisecond))
 				return
 			case <-c.closing:
@@ -187,8 +195,14 @@ func (c *client) close() {
 	c.mutex.Unlock()
 	Logger.Printf("client %d close() - Abandon signal sent to processors", c.Numero)
 
-	c.wg.Wait()      // wait for all current running request processor to end
-	close(c.chanOut) // No more message will be sent to client, close chanOUT
+	c.wg.Wait() // wait for all current running request processor to end
+	// No more message will be sent to client, close chanOUT. Handlers that
+	// answer later (for example after an out-of-band MFA step) are dropped by
+	// send() instead of panicking on the closed channel.
+	c.outMu.Lock()
+	c.outClosed = true
+	close(c.chanOut)
+	c.outMu.Unlock()
 	Logger.Printf("client [%d] request processors ended", c.Numero)
 
 	<-c.writeDone // Wait for the last message sent to be written
@@ -199,10 +213,32 @@ func (c *client) close() {
 }
 
 func (c *client) writeMessage(m *ldap.LDAPMessage) {
-	data, _ := m.Write()
+	// Keep the writer goroutine alive: if it died, every later send would block.
+	defer func() {
+		if r := recover(); r != nil {
+			Logger.Printf("client %d: recovered from panic while writing a response: %v\n%s", c.Numero, r, debug.Stack())
+		}
+	}()
+	data, err := m.Write()
+	if err != nil || data == nil {
+		Logger.Printf("client %d: cannot encode response, not sent: %v", c.Numero, err)
+		return
+	}
 	Logger.Printf(">>> %d - %s - hex=%x", c.Numero, m.ProtocolOpName(), data.Bytes())
 	c.bw.Write(data.Bytes())
 	c.bw.Flush()
+}
+
+// send queues a response for the client. It reports false, and drops the
+// response, if the connection has already been closed.
+func (c *client) send(m *ldap.LDAPMessage) bool {
+	c.outMu.RLock()
+	defer c.outMu.RUnlock()
+	if c.outClosed {
+		return false
+	}
+	c.chanOut <- m
+	return true
 }
 
 // ResponseWriter interface is used by an LDAP handler to
@@ -213,18 +249,30 @@ type ResponseWriter interface {
 }
 
 type responseWriterImpl struct {
-	chanOut   chan *ldap.LDAPMessage
+	client    *client
 	messageID int
 }
 
+// Write queues the response. It is safe to call after the handler has
+// returned; if the client has disconnected by then, the response is dropped.
 func (w responseWriterImpl) Write(po ldap.ProtocolOp) {
 	m := ldap.NewLDAPMessageWithProtocolOp(po)
 	m.SetMessageID(w.messageID)
-	w.chanOut <- m
+	if !w.client.send(m) {
+		Logger.Printf("client %d: connection closed, dropped response to message %d", w.client.Numero, w.messageID)
+	}
 }
 
 func (c *client) ProcessRequestMessage(message *ldap.LDAPMessage) {
 	defer c.wg.Done()
+	// A panicking handler must not crash the server. Its state is unknown, so
+	// end this connection rather than leave the client waiting for a reply.
+	defer func() {
+		if r := recover(); r != nil {
+			Logger.Printf("client %d: recovered from panic in handler for message %d: %v\n%s", c.Numero, message.MessageID().Int(), r, debug.Stack())
+			c.rwc.SetReadDeadline(time.Now())
+		}
+	}()
 
 	var m Message
 	m = Message{
@@ -237,7 +285,7 @@ func (c *client) ProcessRequestMessage(message *ldap.LDAPMessage) {
 	defer c.unregisterRequest(&m)
 
 	var w responseWriterImpl
-	w.chanOut = c.chanOut
+	w.client = c
 	w.messageID = m.MessageID().Int()
 
 	if c.handler != nil {
